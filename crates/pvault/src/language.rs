@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
-use pumpkin_plugin_api::{command::CommandSender, common::Locale, i18n, player::Player};
+use pumpkin_plugin_api::{command::CommandSender, player::Player};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use tracing::warn;
 
@@ -19,11 +19,10 @@ include!(concat!(env!("OUT_DIR"), "/languages.rs"));
 
 type Messages = BTreeMap<String, String>;
 type Tables = BTreeMap<String, Messages>;
-type Index = BTreeMap<String, BTreeMap<String, usize>>;
 
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
-static ACTIVE: Mutex<Index> = Mutex::new(Index::new());
+static ACTIVE: Mutex<Tables> = Mutex::new(Tables::new());
 
 pub struct Language(Cow<'static, str>);
 
@@ -45,12 +44,12 @@ pub fn install(folder: &str) -> Result<(), String> {
         warn!("cannot load language directory, using bundled translations: {error}");
         bundled()
     })?;
-    publish(tables)?;
+    publish(tables);
     Ok(())
 }
 
 pub fn reload(dir: &Path) -> Result<usize, String> {
-    publish(read(dir, false)?)
+    Ok(publish(read(dir, false)?))
 }
 
 fn read(dir: &Path, startup: bool) -> Result<Tables, String> {
@@ -99,48 +98,29 @@ fn read(dir: &Path, startup: bool) -> Result<Tables, String> {
                 File::create_new(&path).and_then(|mut f| f.write_all(json.as_bytes()))
             {
                 warn!("cannot write {}: {error}", path.display());
+            } else {
+                count += 1;
+                remaining -= json.len();
             }
-            count += 1;
-            remaining -= json.len();
         }
     }
     Ok(tables)
 }
 
-// Pumpkin merges translations without removing old keys. Reuse numbered entries in one
-// namespace and expose only those referenced by the latest successful scan.
-fn prepare(tables: Tables) -> Result<(Index, String), String> {
-    let mut index = Index::new();
-    let mut translations = BTreeMap::new();
-    for (locale, messages) in tables {
-        let mut keys = BTreeMap::new();
-        for (key, value) in messages {
-            let slot = translations.len();
-            keys.insert(key, slot);
-            translations.insert(slot, value);
-        }
-        index.insert(locale, keys);
-    }
-    let json = serde_json::to_string(&translations).map_err(|e| e.to_string())?;
-    Ok((index, json))
-}
-
-fn publish(tables: Tables) -> Result<usize, String> {
-    let (index, json) = prepare(tables)?;
+fn publish(tables: Tables) -> usize {
     let mut active = ACTIVE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    i18n::load_translations("pvault", &json, Locale::EnUs);
-    *active = index;
-    Ok(active.len())
+    *active = tables;
+    active.len()
 }
 
-fn resolve(index: &Index, locale: &str, key: &str) -> Option<usize> {
+fn resolve<'a>(tables: &'a Tables, locale: &str, key: &str) -> Option<&'a str> {
     let family = locale.split_once('_').map(|(language, _)| language);
     [Some(locale), family, Some(DEFAULT)]
         .into_iter()
         .flatten()
-        .find_map(|name| index.get(name)?.get(key).copied())
+        .find_map(|name| tables.get(name)?.get(key).map(String::as_str))
 }
 
 impl Language {
@@ -159,10 +139,7 @@ impl Language {
         let active = ACTIVE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match resolve(&active, &self.0, key) {
-            Some(slot) => i18n::translate(&format!("pvault:{slot}"), Locale::EnUs),
-            None => key.to_owned(),
-        }
+        resolve(&active, &self.0, key).unwrap_or(key).to_owned()
     }
 
     pub fn format(&self, key: &str, args: &[(&str, &str)]) -> String {
@@ -254,11 +231,10 @@ mod tests {
         assert!(!dir.path().join("en_us.json").exists());
 
         let lookup = || -> Result<String, Box<dyn std::error::Error>> {
-            let (index, json) = prepare(read(dir.path(), false)?)?;
-            let values: Messages = serde_json::from_str(&json)?;
-            let slot =
-                resolve(&index, &normalize("FR_ca"), "balance.self").ok_or("missing balance")?;
-            Ok(values[&slot.to_string()].clone())
+            let tables = read(dir.path(), false)?;
+            let text =
+                resolve(&tables, &normalize("FR_ca"), "balance.self").ok_or("missing balance")?;
+            Ok(text.to_owned())
         };
         fs::write(&family, r#"{"balance.self":"general"}"#)?;
         fs::write(&region, r#"{"Balance.Self":"regional"}"#)?;

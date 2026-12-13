@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use std::{env, error::Error, fmt::Write, fs, path::Path};
 
 #[path = "src/language/files.rs"]
@@ -14,6 +16,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut source = String::from("const BUNDLED: &[(&str, &str)] = &[\n");
     for (locale, path) in files {
+        println!("cargo::rerun-if-changed={}", path.display());
         let json = fs::read_to_string(path)?;
         writeln!(source, "    ({locale:?}, {json:?}),")?;
     }

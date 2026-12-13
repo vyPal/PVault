@@ -22,14 +22,14 @@ Drop `pvault.wasm` into your server's `plugins/` folder. On first start PVault w
 
 Balances live in `economy.snapshot.json` with a `economy.log.jsonl` transaction log beside it. Both are plain text so that you can read them and the log tells you which plugin asked for every change. The log get's truncated automatically to not use up too much space.
 
-Commands: `/balance [player]` (aliases `/bal`, `/money`), `/pay <player> <amount>`, and `/eco give|take|set <player> <amount>` / `/eco reset <player>`. Permissions are `PVault:command.balance`, `PVault:command.balance.other`, `PVault:command.pay` and `PVault:command.eco`.
+Commands: `/balance [player]` (aliases `/bal`, `/money`), `/pay <player> <amount>`, `/eco give|take|set <player> <amount>` / `/eco reset <player>`, and `/pvault reload`. Permissions are `PVault:command.balance`, `PVault:command.balance.other`, `PVault:command.pay`, `PVault:command.eco`, and `PVault:command.reload`.
 
 > [!NOTE]
 > `/pay` only reaches players who are online.
 
 ### Language
 
-PVault scans `plugins/data/PVault/lang/*.json` at startup and when you run `/pvault reload`. It uses Pumpkin's i18n API and each player's current client language, including separate messages for the payer and recipient. Players can change languages without reconnecting.
+PVault scans `plugins/data/PVault/lang/*.json` at startup and when you run `/pvault reload`. It uses each player's current client language, including separate messages for the payer and recipient. Players can change languages without reconnecting.
 
 To add a language, copy [en_us.json](assets/lang/en_us.json) to a new file such as `ja_jp.json` in that directory. Translate the values, keep the keys and placeholders, then run `/pvault reload` in game or `pvault reload` in the console. No rebuild or server restart is needed. The permission is `PVault:command.reload` (operator level 3 by default).
 

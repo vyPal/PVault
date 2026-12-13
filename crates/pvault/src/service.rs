@@ -25,7 +25,11 @@ pub fn init(folder: &str) -> Result<(), String> {
 }
 
 pub fn with<R>(f: impl FnOnce(&mut Service) -> R) -> Option<R> {
-    SERVICE.lock().ok()?.as_mut().map(f)
+    SERVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+        .map(f)
 }
 
 pub fn shutdown() {
