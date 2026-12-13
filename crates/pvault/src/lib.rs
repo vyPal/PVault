@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use pumpkin_plugin_api::{
-    Context, Plugin, PluginMetadata, Result, permissions, register_plugin, scheduler::SchedulerExt,
+    Context, Plugin, PluginMetadata, Result, permissions, register_plugin, scheduler,
 };
 use pvault_proto::{Message, Request, Response};
 use tracing::{error, info};
 
 mod commands;
+mod language;
 mod service;
 mod store;
 
@@ -34,13 +35,15 @@ impl Plugin for PVault {
         }
     }
 
-    fn on_load(&self, context: Context) -> Result<()> {
-        service::init(&context.get_data_folder())?;
-        commands::register(&context)?;
+    async fn on_load(&self, context: Context) -> Result<()> {
+        let folder = context.get_data_folder();
+        language::install(&folder)?;
+        service::init(&folder)?;
+        commands::register(&context).await?;
 
         let interval =
             service::with(|service| service.economy().config().autosave_ticks).unwrap_or(6000);
-        context.schedule_repeating_task(interval, interval, |_| {
+        scheduler::schedule_repeating_task(interval, interval, |_| async {
             service::with(service::Service::flush);
         });
 
@@ -51,12 +54,16 @@ impl Plugin for PVault {
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> Result<()> {
+    async fn on_unload(&self, _context: Context) -> Result<()> {
         service::shutdown();
         Ok(())
     }
 
-    fn handle_ipc_message(&self, sender: String, message: Vec<u8>) -> Result<Vec<u8>, String> {
+    async fn handle_ipc_message(
+        &self,
+        sender: String,
+        message: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
         let request = Request::decode(message.as_slice()).map_err(|error| {
             error!("{sender} sent something that is not a PVault request: {error}");
             format!("expected a pvault.economy.v1.Request: {error}")

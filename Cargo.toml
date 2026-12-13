@@ -18,11 +18,11 @@ repository = "https://github.com/vyPal/PVault"
 [workspace.dependencies]
 pvault-core = { path = "crates/pvault-core", version = "1.0.0" }
 pvault-proto = { path = "crates/pvault-proto", version = "1.0.0" }
-pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", package = "pumpkin-plugin-api" }
-prost = "0.14"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tracing = "0.1"
+pumpkin-plugin-api = "=0.3.0"
+prost = "0.14.6"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tracing = "0.1.44"
 
 [profile.release]
 lto = true

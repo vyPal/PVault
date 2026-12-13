@@ -27,11 +27,33 @@ Commands: `/balance [player]` (aliases `/bal`, `/money`), `/pay <player> <amount
 > [!NOTE]
 > `/pay` only reaches players who are online.
 
+### Language
+
+PVault scans `plugins/data/PVault/lang/*.json` at startup and when you run `/pvault reload`. It uses Pumpkin's i18n API and each player's current client language, including separate messages for the payer and recipient. Players can change languages without reconnecting.
+
+To add a language, copy [en_us.json](assets/lang/en_us.json) to a new file such as `ja_jp.json` in that directory. Translate the values, keep the keys and placeholders, then run `/pvault reload` in game or `pvault reload` in the console. No rebuild or server restart is needed. The permission is `PVault:command.reload` (operator level 3 by default).
+
+A language file can also contain just a few translations. For example, this is a complete, valid `ja_jp.json` file.
+
+```json
+{
+  "balance.self": "残高は {balance} です。",
+  "pay.received": "{player} から {amount} を受け取りました。"
+}
+```
+
+- PVault looks up each key separately. A client using `fr-CA` tries `fr_ca.json`, then `fr.json`, then `en_us.json`, then bundled English. The console uses English. Locale names are case-insensitive and treat hyphens and underscores alike.
+- Use a flat JSON object with string values. Keys are case-insensitive. Keep placeholders such as `{player}`, `{amount}`, `{balance}`, `{digits}` and `{count}`. Currency formatting still comes from `config.json`.
+- Reloading picks up added, edited and deleted files and keys. PVault validates the full set before switching. If any file is unreadable, malformed, over the size limit or contains duplicate keys, or two filenames represent the same locale, the current translations stay active. Check the server log for details. The limits are 256 files, 256 KiB per file and 8 MiB in total.
+- Only startup creates missing bundled files, currently [en_us.json](assets/lang/en_us.json) and [zh_cn.json](assets/lang/zh_cn.json). Existing files are preserved. When upgrading from an older translation, copy any new keys you want to translate, including `reload.success` and `reload.failed`. Missing keys fall back to English.
+
+The reload command only changes translations. It leaves the ledger, IPC and economy configuration alone. Pumpkin registers one English description per command and permission at startup, so changing those descriptions requires a restart. Pumpkin controls its own command parsing and error prefixes.
+
 ## For plugin authors
 
 PVault listens on the IPC name `PVault` and speaks protobuf. The contract is [`proto/pvault/economy/v1/economy.proto`](proto/pvault/economy/v1/economy.proto), explained in [`docs/spec/economy-v1.md`](docs/spec/economy-v1.md). It's versioned with the plugin: same major version means you should be compatible.
 
-In Rust, use the client crate and skip the wire format:
+With Pumpkin Wasm API `0.2.0`, await the Rust client calls in an async plugin callback.
 
 ```toml
 [dependencies]
@@ -42,8 +64,8 @@ pvault-ipc = { git = "https://github.com/vyPal/PVault" }
 use pvault_ipc::{Economy, account};
 
 let wallet = account::player(&player.get_id());
-if Economy::has(&wallet, price)? {
-    Economy::withdraw(&wallet, price, "bought a diamond pickaxe")?;
+if Economy::has(&wallet, price).await? {
+    Economy::withdraw(&wallet, price, "bought a diamond pickaxe").await?;
 }
 ```
 
@@ -52,11 +74,11 @@ if Economy::has(&wallet, price)? {
 ## Building
 
 ```sh
-cargo build --release              # the plugin, for wasm32-wasip2
-cargo test --target x86_64-unknown-linux-gnu -p pvault-core -p pvault-proto
+cargo build --release              # the plugin, for wasm32-wasip3
+cargo test --workspace --locked --target x86_64-unknown-linux-gnu
 ```
 
-`.cargo/config.toml` targets wasm, so the pure crates need an explicit host target to run their tests. After editing the `.proto`, regenerate the checked-in bindings:
+`.cargo/config.toml` targets Wasm. Use your host target to run the workspace tests, including PVault's language tests. After editing the `.proto`, regenerate the checked-in bindings:
 
 ```sh
 cargo run -p proto-gen --target x86_64-unknown-linux-gnu
@@ -68,7 +90,7 @@ That uses [protox](https://github.com/andrewhickman/protox), so you don't need `
 
 | crate | what it is |
 |---|---|
-| `crates/pvault` | the plugin: IPC entry point, storage, commands |
+| `crates/pvault` | the plugin, including IPC, storage, commands and localization |
 | `crates/pvault-core` | the ledger and request dispatch, unit-tested |
 | `crates/pvault-proto` | generated message types, the published contract |
 | `crates/pvault-ipc` | typed client for other plugins |

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::path::PathBuf;
+
 use pumpkin_plugin_api::{
     Context, Result, Server,
     command::{Command, CommandError, CommandNode, CommandSender, ConsumedArgs},
@@ -11,11 +13,13 @@ use pumpkin_plugin_api::{
     text::TextComponent,
     uuid::Uuid,
 };
-use pvault_core::{ADMIN_SENDER, parse_amount};
+use pvault_core::{ADMIN_SENDER, money::ParseAmountError, parse_amount};
 use pvault_proto::{
-    AccountId, Deposit, Request, Response, SetBalance, Transfer, Withdraw, request, response,
+    AccountId, Deposit, ErrorCode, Request, Response, SetBalance, Transfer, Withdraw, request,
+    response,
 };
 
+use crate::language::{self, ENGLISH, Language};
 use crate::service;
 
 const TARGET: &str = "player";
@@ -25,30 +29,38 @@ const BALANCE_PERMISSION: &str = "PVault:command.balance";
 const BALANCE_OTHER_PERMISSION: &str = "PVault:command.balance.other";
 const PAY_PERMISSION: &str = "PVault:command.pay";
 const ECO_PERMISSION: &str = "PVault:command.eco";
+const RELOAD_PERMISSION: &str = "PVault:command.reload";
 
-pub fn register(context: &Context) -> Result<()> {
+pub async fn register(context: &Context) -> Result<()> {
+    // Pumpkin stores a single description at registration time for all clients.
     for permission in [
         Permission {
             node: BALANCE_PERMISSION.into(),
-            description: "Check your own balance".into(),
+            description: ENGLISH.text("permission.balance"),
             default: PermissionDefault::Allow,
             children: Vec::new(),
         },
         Permission {
             node: BALANCE_OTHER_PERMISSION.into(),
-            description: "Check someone else's balance".into(),
+            description: ENGLISH.text("permission.balance.other"),
             default: PermissionDefault::Op(PermissionLevel::Two),
             children: Vec::new(),
         },
         Permission {
             node: PAY_PERMISSION.into(),
-            description: "Pay another player".into(),
+            description: ENGLISH.text("permission.pay"),
             default: PermissionDefault::Allow,
             children: Vec::new(),
         },
         Permission {
             node: ECO_PERMISSION.into(),
-            description: "Change balances directly".into(),
+            description: ENGLISH.text("permission.eco"),
+            default: PermissionDefault::Op(PermissionLevel::Three),
+            children: Vec::new(),
+        },
+        Permission {
+            node: RELOAD_PERMISSION.into(),
+            description: ENGLISH.text("permission.reload"),
             default: PermissionDefault::Op(PermissionLevel::Three),
             children: Vec::new(),
         },
@@ -62,17 +74,21 @@ pub fn register(context: &Context) -> Result<()> {
             "bal".to_string(),
             "money".to_string(),
         ],
-        "Show a balance",
+        &ENGLISH.text("command.balance"),
     )
     .then(CommandNode::argument(TARGET, &ArgumentType::Players).execute(BalanceCommand))
     .execute(BalanceCommand);
-    context.register_command(balance, BALANCE_PERMISSION);
+    context
+        .register_command(balance, BALANCE_PERMISSION.to_owned())
+        .await;
 
-    let pay = Command::new(&["pay".to_string()], "Pay another player")
+    let pay = Command::new(&["pay".to_string()], &ENGLISH.text("command.pay"))
         .then(CommandNode::argument(TARGET, &ArgumentType::Players).then(amount_node(PayCommand)));
-    context.register_command(pay, PAY_PERMISSION);
+    context
+        .register_command(pay, PAY_PERMISSION.to_owned())
+        .await;
 
-    let mut eco = Command::new(&["eco".to_string()], "Manage balances");
+    let mut eco = Command::new(&["eco".to_string()], &ENGLISH.text("command.eco"));
     for (verb, action) in [
         ("give", Action::Give),
         ("take", Action::Take),
@@ -87,9 +103,44 @@ pub fn register(context: &Context) -> Result<()> {
         CommandNode::argument(TARGET, &ArgumentType::Players).execute(EcoCommand(Action::Reset)),
     );
     eco = eco.then(reset);
-    context.register_command(eco, ECO_PERMISSION);
+    context
+        .register_command(eco, ECO_PERMISSION.to_owned())
+        .await;
+
+    let dir = PathBuf::from(context.get_data_folder()).join("lang");
+    let pvault = Command::new(&["pvault".to_string()], &ENGLISH.text("command.pvault"))
+        .then(CommandNode::literal("reload").execute(ReloadCommand(dir)));
+    context
+        .register_command(pvault, RELOAD_PERMISSION.to_owned())
+        .await;
 
     Ok(())
+}
+
+struct ReloadCommand(PathBuf);
+
+impl CommandHandler for ReloadCommand {
+    async fn handle(
+        &self,
+        sender: CommandSender,
+        _server: Server,
+        _args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        if !sender.has_permission(RELOAD_PERMISSION.to_owned()).await {
+            return Err(failed(
+                &Language::for_sender(&sender),
+                "error.permission_denied",
+            ));
+        }
+        let count = language::reload(&self.0).map_err(|error| {
+            tracing::warn!("cannot reload language packs: {error}");
+            failed(&Language::for_sender(&sender), "reload.failed")
+        })?;
+        let message = Language::for_sender(&sender)
+            .format("reload.success", &[("count", &count.to_string())]);
+        reply(&sender, &message, NamedColor::Green);
+        Ok(1)
+    }
 }
 
 fn amount_node<H: CommandHandler + 'static>(handler: H) -> CommandNode {
@@ -99,29 +150,41 @@ fn amount_node<H: CommandHandler + 'static>(handler: H) -> CommandNode {
 struct BalanceCommand;
 
 impl CommandHandler for BalanceCommand {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
-        server: Server,
+        _server: Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let targets = players(&args);
 
         if targets.is_empty() {
             let player = require_player(&sender)?;
-            let balance = balance_of(&player)?;
-            reply(&sender, &format!("You have {balance}."), NamedColor::Green);
+            let lang = &Language::for_player(&player);
+            let balance = balance_of(&player, lang)?;
+            reply(
+                &sender,
+                &lang.format("balance.self", &[("balance", &balance)]),
+                NamedColor::Green,
+            );
             return Ok(1);
         }
 
-        if !sender.has_permission(&server, BALANCE_OTHER_PERMISSION) {
-            return Err(CommandError::PermissionDenied);
+        let lang = &Language::for_sender(&sender);
+        if !sender
+            .has_permission(BALANCE_OTHER_PERMISSION.to_owned())
+            .await
+        {
+            return Err(failed(lang, "error.permission_denied"));
         }
         for target in &targets {
-            let balance = balance_of(target)?;
+            let balance = balance_of(target, lang)?;
             reply(
                 &sender,
-                &format!("{} has {balance}.", target.get_name()),
+                &lang.format(
+                    "balance.other",
+                    &[("player", &target.get_name()), ("balance", &balance)],
+                ),
                 NamedColor::Green,
             );
         }
@@ -132,21 +195,22 @@ impl CommandHandler for BalanceCommand {
 struct PayCommand;
 
 impl CommandHandler for PayCommand {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let payer = require_player(&sender)?;
-        let target = single_target(&args, &sender)?;
+        let lang = &Language::for_player(&payer);
+        let target = single_target(&args, lang)?;
         if uuid_bytes(&target.get_id()) == uuid_bytes(&payer.get_id()) {
-            return Err(failed("You cannot pay yourself."));
+            return Err(failed(lang, "pay.self"));
         }
-        let amount = amount(&args, &sender)?;
+        let amount = amount(&args, lang)?;
 
         let response = execute(
-            ADMIN_SENDER,
+            lang,
             request::Body::Transfer(Transfer {
                 from: Some(AccountId::player(uuid_bytes(&payer.get_id()))),
                 to: Some(AccountId::player(uuid_bytes(&target.get_id()))),
@@ -157,21 +221,31 @@ impl CommandHandler for PayCommand {
 
         match response.body {
             Some(response::Body::Transfer(result)) => {
-                let paid = format_amount(amount)?;
+                let paid = format_amount(amount, lang)?;
                 reply(
                     &sender,
-                    &format!("Paid {paid} to {}.", target.get_name()),
+                    &lang.format(
+                        "pay.sent",
+                        &[("amount", &paid), ("player", &target.get_name())],
+                    ),
                     NamedColor::Green,
                 );
-                let left = format_amount(result.from.map_or(0, |balance| balance.amount))?;
-                reply(&sender, &format!("You now have {left}."), NamedColor::Gray);
+                let left = format_amount(result.from.map_or(0, |balance| balance.amount), lang)?;
+                reply(
+                    &sender,
+                    &lang.format("pay.remaining", &[("balance", &left)]),
+                    NamedColor::Gray,
+                );
 
-                let note = TextComponent::text(&format!("{} paid you {paid}.", sender.get_name()))
-                    .color_named(NamedColor::Green);
+                let received = Language::for_player(&target).format(
+                    "pay.received",
+                    &[("player", &payer.get_name()), ("amount", &paid)],
+                );
+                let note = TextComponent::text(&received).color_named(NamedColor::Green);
                 target.send_system_message(note, false);
                 Ok(1)
             }
-            _ => Err(failed(&describe(&response))),
+            _ => Err(response_error(&response, lang)),
         }
     }
 }
@@ -187,20 +261,23 @@ enum Action {
 struct EcoCommand(Action);
 
 impl CommandHandler for EcoCommand {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
+        let lang = &Language::for_sender(&sender);
         let targets = players(&args);
         if targets.is_empty() {
-            return Err(failed("Name at least one player."));
+            return Err(failed(lang, "error.no_players"));
         }
 
         let amount = match self.0 {
-            Action::Reset => starting_balance()?,
-            _ => amount(&args, &sender)?,
+            Action::Reset => {
+                with_service(lang, |service| service.economy().config().starting_balance)?
+            }
+            _ => amount(&args, lang)?,
         };
 
         for target in &targets {
@@ -224,48 +301,56 @@ impl CommandHandler for EcoCommand {
                 }),
             };
 
-            let response = execute(ADMIN_SENDER, body)?;
+            let response = execute(lang, body)?;
             match response.body {
                 Some(response::Body::Balance(balance)) => {
-                    let now = format_amount(balance.amount)?;
+                    let now = format_amount(balance.amount, lang)?;
                     reply(
                         &sender,
-                        &format!("{} now has {now}.", target.get_name()),
+                        &lang.format(
+                            "eco.updated",
+                            &[("player", &target.get_name()), ("balance", &now)],
+                        ),
                         NamedColor::Green,
                     );
                 }
-                _ => return Err(failed(&describe(&response))),
+                _ => return Err(response_error(&response, lang)),
             }
         }
         Ok(1)
     }
 }
 
-fn execute(sender: &str, body: request::Body) -> Result<Response, CommandError> {
-    service::with(|service| service.execute(sender, &Request::new(body))).ok_or_else(not_ready)
+fn with_service<T>(
+    lang: &Language,
+    f: impl FnOnce(&mut service::Service) -> T,
+) -> Result<T, CommandError> {
+    service::with(f).ok_or_else(|| failed(lang, "error.loading"))
 }
 
-fn balance_of(player: &Player) -> Result<String, CommandError> {
+fn execute(lang: &Language, body: request::Body) -> Result<Response, CommandError> {
+    with_service(lang, |service| {
+        service.execute(ADMIN_SENDER, &Request::new(body))
+    })
+}
+
+fn balance_of(player: &Player, lang: &Language) -> Result<String, CommandError> {
     let account = AccountId::player(uuid_bytes(&player.get_id()));
     let response = execute(
-        ADMIN_SENDER,
+        lang,
         request::Body::GetBalance(pvault_proto::GetBalance {
             account: Some(account),
         }),
     )?;
 
     match response.body {
-        Some(response::Body::Balance(balance)) => format_amount(balance.amount),
-        _ => Err(failed(&describe(&response))),
+        Some(response::Body::Balance(balance)) => format_amount(balance.amount, lang),
+        _ => Err(response_error(&response, lang)),
     }
 }
 
-fn format_amount(amount: i64) -> Result<String, CommandError> {
-    service::with(|service| service.format(amount)).ok_or_else(not_ready)
-}
-
-fn starting_balance() -> Result<i64, CommandError> {
-    service::with(|service| service.economy().config().starting_balance).ok_or_else(not_ready)
+fn format_amount(amount: i64, lang: &Language) -> Result<String, CommandError> {
+    with_service(lang, |service| service.format(amount))
 }
 
 fn players(args: &ConsumedArgs) -> Vec<Player> {
@@ -275,32 +360,35 @@ fn players(args: &ConsumedArgs) -> Vec<Player> {
     }
 }
 
-fn single_target(args: &ConsumedArgs, sender: &CommandSender) -> Result<Player, CommandError> {
+fn single_target(args: &ConsumedArgs, lang: &Language) -> Result<Player, CommandError> {
     let mut targets = players(args);
     if targets.len() != 1 {
-        reply(sender, "Name exactly one player.", NamedColor::Red);
-        return Err(CommandError::InvalidRequirement);
+        return Err(failed(lang, "error.one_player"));
     }
     Ok(targets.remove(0))
 }
 
-fn amount(args: &ConsumedArgs, sender: &CommandSender) -> Result<i64, CommandError> {
+fn amount(args: &ConsumedArgs, lang: &Language) -> Result<i64, CommandError> {
     let Arg::Simple(text) = args.get_value(AMOUNT) else {
-        return Err(failed("Give an amount."));
+        return Err(failed(lang, "error.amount_required"));
     };
-    let digits = service::with(|service| service.economy().config().fraction_digits)
-        .ok_or_else(not_ready)?;
+    let digits = with_service(lang, |service| service.economy().config().fraction_digits)?;
 
-    parse_amount(&text, digits).map_err(|error| {
-        reply(sender, &format!("{error}."), NamedColor::Red);
-        CommandError::InvalidRequirement
+    parse_amount(&text, digits).map_err(|error| match error {
+        ParseAmountError::Empty => failed(lang, "error.amount_required"),
+        ParseAmountError::NotANumber => failed(lang, "error.not_a_number"),
+        ParseAmountError::TooLarge => failed(lang, "error.too_large"),
+        ParseAmountError::TooPrecise { allowed } => {
+            let message = lang.format("error.too_precise", &[("digits", &allowed.to_string())]);
+            CommandError::CommandFailed(TextComponent::text(&message))
+        }
     })
 }
 
 fn require_player(sender: &CommandSender) -> Result<Player, CommandError> {
     sender
         .as_player()
-        .ok_or_else(|| failed("Only a player can run that."))
+        .ok_or_else(|| failed(&ENGLISH, "error.player_only"))
 }
 
 fn uuid_bytes(uuid: &Uuid) -> [u8; 16] {
@@ -310,11 +398,26 @@ fn uuid_bytes(uuid: &Uuid) -> [u8; 16] {
     bytes
 }
 
-fn describe(response: &Response) -> String {
-    match &response.body {
-        Some(response::Body::Error(error)) => error.message.clone(),
-        _ => "PVault returned something unexpected.".to_string(),
-    }
+fn response_error(response: &Response, lang: &Language) -> CommandError {
+    let code = match &response.body {
+        Some(response::Body::Error(error)) => error.code(),
+        _ => ErrorCode::Unspecified,
+    };
+    let key = match code {
+        ErrorCode::Unspecified => "error.unexpected",
+        ErrorCode::Malformed => "error.malformed",
+        ErrorCode::VersionMismatch => "error.version_mismatch",
+        ErrorCode::UnknownRequest => "error.unknown_request",
+        ErrorCode::InvalidAccount => "error.invalid_account",
+        ErrorCode::AccountNotFound => "error.account_not_found",
+        ErrorCode::AccountExists => "error.account_exists",
+        ErrorCode::InsufficientFunds => "error.insufficient_funds",
+        ErrorCode::InvalidAmount => "error.invalid_amount",
+        ErrorCode::PermissionDenied => "error.permission_denied",
+        ErrorCode::Overflow => "error.overflow",
+        ErrorCode::StorageError => "error.storage",
+    };
+    failed(lang, key)
 }
 
 fn reply(sender: &CommandSender, message: &str, color: NamedColor) {
@@ -322,10 +425,6 @@ fn reply(sender: &CommandSender, message: &str, color: NamedColor) {
     sender.send_message(text);
 }
 
-fn failed(message: &str) -> CommandError {
-    CommandError::CommandFailed(TextComponent::text(message))
-}
-
-fn not_ready() -> CommandError {
-    failed("PVault is still loading.")
+fn failed(lang: &Language, key: &str) -> CommandError {
+    CommandError::CommandFailed(TextComponent::text(&lang.text(key)))
 }

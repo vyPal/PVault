@@ -6,7 +6,7 @@
 
 use pumpkin_plugin_api::{
     Context, Plugin, PluginMetadata, Result, Server,
-    events::{EventData, EventHandler, EventPriority, PlayerJoinEvent},
+    events::{EventHandler, EventPriority, EventRef, PlayerJoinEvent},
     register_plugin,
 };
 use pvault_ipc::{Economy, account};
@@ -33,20 +33,22 @@ impl Plugin for Consumer {
         }
     }
 
-    fn on_load(&self, context: Context) -> Result<()> {
-        let currency = Economy::currency().map_err(|e| e.to_string())?;
+    async fn on_load(&self, context: Context) -> Result<()> {
+        let currency = Economy::currency().await.map_err(|e| e.to_string())?;
         info!(
             "PVault is running with {} ({} decimal places)",
             currency.plural, currency.fraction_digits
         );
 
         let till = account::named(NAMESPACE, "till");
-        if !Economy::exists(&till).map_err(|e| e.to_string())? {
-            Economy::create_account(&till, Some(0)).map_err(|e| e.to_string())?;
+        if !Economy::exists(&till).await.map_err(|e| e.to_string())? {
+            Economy::create_account(&till, Some(0))
+                .await
+                .map_err(|e| e.to_string())?;
             info!("opened a till");
         }
 
-        context.register_event_handler(JoinHandler, EventPriority::Normal, false)?;
+        context.register_event_handler(JoinHandler, EventPriority::Normal, false);
         Ok(())
     }
 }
@@ -54,15 +56,15 @@ impl Plugin for Consumer {
 struct JoinHandler;
 
 impl EventHandler<PlayerJoinEvent> for JoinHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        event: EventData<PlayerJoinEvent>,
-    ) -> EventData<PlayerJoinEvent> {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerJoinEvent>) {
+        let Ok(event) = event.get() else {
+            warn!("Could not read the player join event");
+            return;
+        };
         let player = account::player(&event.player.get_id());
         let till = account::named(NAMESPACE, "till");
 
-        match Economy::transfer(&player, &till, ENTRY_FEE, "entry fee") {
+        match Economy::transfer(&player, &till, ENTRY_FEE, "entry fee").await {
             Ok(result) => info!(
                 "charged {} an entry fee, {} left",
                 event.player.get_name(),
@@ -73,8 +75,6 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
             }
             Err(error) => warn!("could not charge the entry fee: {error}"),
         }
-
-        event
     }
 }
 
