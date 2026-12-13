@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::cell::RefCell;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pvault_core::{Economy, format_amount};
@@ -10,11 +10,9 @@ use tracing::{error, warn};
 
 use crate::store::Store;
 
-thread_local! {
-    static SERVICE: RefCell<Option<Service>> = const { RefCell::new(None) };
-}
+// WASIp3 callbacks have separate task-local storage, but share one ledger.
+static SERVICE: Mutex<Option<Service>> = Mutex::new(None);
 
-// TODO: Replace with something else once wasip3 drops
 pub struct Service {
     economy: Economy,
     store: Store,
@@ -22,21 +20,22 @@ pub struct Service {
 
 pub fn init(folder: &str) -> Result<(), String> {
     let (store, economy) = Store::open(Path::new(folder))?;
-    SERVICE.with_borrow_mut(|service| *service = Some(Service { economy, store }));
+    *SERVICE.lock().map_err(|_| "ledger lock poisoned")? = Some(Service { economy, store });
     Ok(())
 }
 
 pub fn with<R>(f: impl FnOnce(&mut Service) -> R) -> Option<R> {
-    SERVICE.with_borrow_mut(|service| service.as_mut().map(f))
+    SERVICE.lock().ok()?.as_mut().map(f)
 }
 
 pub fn shutdown() {
-    SERVICE.with_borrow_mut(|service| {
-        if let Some(service) = service.as_mut() {
-            service.flush();
-        }
-        *service = None;
-    });
+    let service = SERVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(mut service) = service {
+        service.flush();
+    }
 }
 
 impl Service {

@@ -7,10 +7,10 @@ How other Pumpkin plugins talk to PVault's economy. The message definitions live
 PVault registers itself under the plugin name **`PVault`**. That string is the IPC recipient id:
 
 ```rust
-let reply = pumpkin_plugin_api::ipc::send_ipc_message("PVault", &request_bytes);
+let reply = pumpkin_plugin_api::ipc::send_ipc_message("PVault".into(), request_bytes).await;
 ```
 
-The payload is an encoded `pvault.economy.v1.Request`; the reply is an encoded `pvault.economy.v1.Response`. Calls are synchronous (since Pumpkin uses wasip2 at the moment), the host runs PVault's handler and hands you the bytes back.
+The payload is an encoded `pvault.economy.v1.Request`; the reply is an encoded `pvault.economy.v1.Response`. Await the host call to receive the reply from PVault's handler.
 
 Three failures happen below the message layer:
 
@@ -101,7 +101,7 @@ server owners reading the audit trail, used to write something useful ("bought 3
 - A request either fully applies or changes nothing. There is no partial transfer.
 - A mutation is written to the transaction log and flushed **before** it is applied in memory, so a crash can't acknowledge a change that then vanishes. If the write fails you get `STORAGE_ERROR` and nothing changed.
 - Requests are handled one at a time, in order.
-- There is no idempotency key in 1.x. Sending the same deposit twice deposits twice. Since the call is synchronous and in-process, there's no delivery retry to worry about, but don't retry a mutation after a timeout without checking the balance first.
+- There is no idempotency key in 1.x. Sending the same deposit twice deposits twice. Check the balance before retrying a mutation after a timeout.
 
 ## Rust client
 
@@ -113,7 +113,7 @@ use pvault_ipc::{Economy, account};
 let wallet = account::player(&player.get_id());
 let till = account::named("myshop", "till");
 
-match Economy::transfer(&wallet, &till, price, "bought a pickaxe") {
+match Economy::transfer(&wallet, &till, price, "bought a pickaxe").await {
     Ok(_) => player.send_system_message(TextComponent::text("Sold!"), false),
     Err(error) if error.is_insufficient_funds() => { /* too poor */ }
     Err(error) => warn!("economy call failed: {error}"),

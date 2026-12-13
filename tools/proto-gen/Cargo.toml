@@ -9,5 +9,5 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-prost-build = "0.14"
-protox = "0.9"
+prost-build = "0.14.6"
+protox = "0.10.0"

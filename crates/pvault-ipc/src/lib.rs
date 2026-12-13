@@ -6,12 +6,12 @@
 //! use pvault_ipc::{Economy, account};
 //!
 //! let player = account::player(&player.get_id());
-//! if Economy::has(&player, 500)? {
-//!     Economy::withdraw(&player, 500, "bought a diamond pickaxe")?;
+//! if Economy::has(&player, 500).await? {
+//!     Economy::withdraw(&player, 500, "bought a diamond pickaxe").await?;
 //! }
 //! ```
 //!
-//! Every call is a synchronous host round-trip to the plugin named `PVault`.
+//! Every call is an asynchronous host round-trip to the plugin named `PVault`.
 
 use pumpkin_plugin_api::{ipc, uuid::Uuid};
 use pvault_proto::{
@@ -102,8 +102,8 @@ impl Economy {
     ///
     /// # Errors
     /// If PVault is unreachable or answers with an error.
-    pub fn currency() -> Result<CurrencyInfo> {
-        match send(request::Body::GetCurrency(pvault_proto::GetCurrency {}))? {
+    pub async fn currency() -> Result<CurrencyInfo> {
+        match send(request::Body::GetCurrency(pvault_proto::GetCurrency {})).await? {
             response::Body::Currency(info) => Ok(info),
             _ => Err(Error::Unexpected),
         }
@@ -111,20 +111,23 @@ impl Economy {
 
     /// # Errors
     /// If PVault is unreachable or the account is unknown.
-    pub fn balance(account: &AccountId) -> Result<i64> {
+    pub async fn balance(account: &AccountId) -> Result<i64> {
         Self::balance_of(request::Body::GetBalance(pvault_proto::GetBalance {
             account: Some(account.clone()),
         }))
+        .await
         .map(|balance| balance.amount)
     }
 
     /// # Errors
     /// If PVault is unreachable or the account is unknown.
-    pub fn has(account: &AccountId, amount: i64) -> Result<bool> {
+    pub async fn has(account: &AccountId, amount: i64) -> Result<bool> {
         match send(request::Body::HasBalance(pvault_proto::HasBalance {
             account: Some(account.clone()),
             amount,
-        }))? {
+        }))
+        .await?
+        {
             response::Body::HasBalance(result) => Ok(result.sufficient),
             _ => Err(Error::Unexpected),
         }
@@ -132,29 +135,31 @@ impl Economy {
 
     /// # Errors
     /// If PVault is unreachable, the account is unknown, or the balance would overflow.
-    pub fn deposit(account: &AccountId, amount: i64, reason: &str) -> Result<Balance> {
+    pub async fn deposit(account: &AccountId, amount: i64, reason: &str) -> Result<Balance> {
         Self::balance_of(request::Body::Deposit(pvault_proto::Deposit {
             account: Some(account.clone()),
             amount,
             reason: reason.to_owned(),
         }))
+        .await
     }
 
     /// # Errors
     /// If PVault is unreachable, the account is unknown, or it cannot cover `amount`.
-    pub fn withdraw(account: &AccountId, amount: i64, reason: &str) -> Result<Balance> {
+    pub async fn withdraw(account: &AccountId, amount: i64, reason: &str) -> Result<Balance> {
         Self::balance_of(request::Body::Withdraw(pvault_proto::Withdraw {
             account: Some(account.clone()),
             amount,
             reason: reason.to_owned(),
         }))
+        .await
     }
 
     /// Moves money between two accounts, or changes neither.
     ///
     /// # Errors
     /// If PVault is unreachable, either account is unknown, or `from` cannot cover `amount`.
-    pub fn transfer(
+    pub async fn transfer(
         from: &AccountId,
         to: &AccountId,
         amount: i64,
@@ -165,7 +170,9 @@ impl Economy {
             to: Some(to.clone()),
             amount,
             reason: reason.to_owned(),
-        }))? {
+        }))
+        .await?
+        {
             response::Body::Transfer(result) => Ok(result),
             _ => Err(Error::Unexpected),
         }
@@ -175,62 +182,66 @@ impl Economy {
     ///
     /// # Errors
     /// If PVault is unreachable, the account is unknown, or it belongs to another plugin.
-    pub fn set_balance(account: &AccountId, amount: i64, reason: &str) -> Result<Balance> {
+    pub async fn set_balance(account: &AccountId, amount: i64, reason: &str) -> Result<Balance> {
         Self::balance_of(request::Body::SetBalance(pvault_proto::SetBalance {
             account: Some(account.clone()),
             amount,
             reason: reason.to_owned(),
         }))
+        .await
     }
 
     /// Creates an account. Named accounts must exist before they can be used.
     ///
     /// # Errors
     /// If PVault is unreachable or the account already exists.
-    pub fn create_account(account: &AccountId, initial_balance: Option<i64>) -> Result<i64> {
+    pub async fn create_account(account: &AccountId, initial_balance: Option<i64>) -> Result<i64> {
         Self::status(request::Body::CreateAccount(pvault_proto::CreateAccount {
             account: Some(account.clone()),
             initial_balance,
         }))
+        .await
         .map(|status| status.balance)
     }
 
     /// # Errors
     /// If PVault is unreachable.
-    pub fn exists(account: &AccountId) -> Result<bool> {
+    pub async fn exists(account: &AccountId) -> Result<bool> {
         Self::status(request::Body::AccountExists(pvault_proto::AccountExists {
             account: Some(account.clone()),
         }))
+        .await
         .map(|status| status.exists)
     }
 
     /// # Errors
     /// If PVault is unreachable, the account is unknown, or it belongs to another plugin.
-    pub fn delete_account(account: &AccountId) -> Result<()> {
+    pub async fn delete_account(account: &AccountId) -> Result<()> {
         Self::status(request::Body::DeleteAccount(pvault_proto::DeleteAccount {
             account: Some(account.clone()),
         }))
+        .await
         .map(|_| ())
     }
 
-    fn balance_of(body: request::Body) -> Result<Balance> {
-        match send(body)? {
+    async fn balance_of(body: request::Body) -> Result<Balance> {
+        match send(body).await? {
             response::Body::Balance(balance) => Ok(balance),
             _ => Err(Error::Unexpected),
         }
     }
 
-    fn status(body: request::Body) -> Result<AccountStatus> {
-        match send(body)? {
+    async fn status(body: request::Body) -> Result<AccountStatus> {
+        match send(body).await? {
             response::Body::Account(status) => Ok(status),
             _ => Err(Error::Unexpected),
         }
     }
 }
 
-fn send(body: request::Body) -> Result<response::Body> {
+async fn send(body: request::Body) -> Result<response::Body> {
     let message = Request::new(body).encode_to_vec();
-    let reply = match ipc::send_ipc_message(PLUGIN_NAME, &message) {
+    let reply = match ipc::send_ipc_message(PLUGIN_NAME.to_owned(), message).await {
         Ok(Ok(reply)) => reply,
         Ok(Err(message)) => return Err(Error::Transport(message)),
         Err(()) => return Err(Error::Unreachable),
